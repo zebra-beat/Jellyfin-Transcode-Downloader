@@ -30,6 +30,27 @@ You can queue multiple items: navigate to another movie or episode and add more 
 while one is already in progress. Each queued item waits its turn and starts automatically
 when the one ahead of it finishes.
 
+### Downloading entire seasons or shows
+
+Open the **"More" menu** (`⋯`) on any **season or show** (either on its detail page or on its
+card) and choose **"Download all (Transcode…)"**. The picker loads all downloadable episodes
+and lets you pick one codec and quality setting for the whole batch:
+
+- **Per-episode resolution/bitrate matching**: choosing **Source resolution** matches each
+  episode to its own native resolution and bitrate (e.g. mixed 1080p/4K seasons keep each
+  episode's native resolution).
+- **Total estimated size**: every option shows the combined estimated download size across all
+  selected episodes.
+- **Audio language**: when episodes contain multiple audio languages, choose a preferred
+  language for the whole batch (or keep each episode's default track). Episodes without that
+  language fall back to their default audio track.
+- **Include Specials**: when downloading an entire show that has a Specials season (Season 0),
+  specials are excluded by default and can be toggled on inside the picker.
+
+> Most browsers ask permission the first time a page triggers multiple file downloads in a row
+> — click **Allow** when prompted so every episode saves. Downloading entire seasons or shows is
+> not supported inside the Jellyfin Android app WebView; use a desktop or mobile browser instead.
+
 ### Choosing a codec
 
 The picker offers **H.264 (AVC)**, **HEVC (H.265)** and **AV1** for video, and **AAC** or
@@ -102,9 +123,11 @@ prefix because VBR encoding means the real size can vary by ±10–15%.
 ### Download queue
 
 A panel in the bottom-right corner shows all queued downloads, each labelled with its codecs
-and bitrate. The active item displays a progress bar; items waiting to start show "Waiting…".
-Each item has its own **✕** cancel button — cancelling removes only that item and the next one
-starts automatically. The panel disappears when the queue is empty.
+and bitrate, with a header showing the current queue count and a **Cancel all** button when
+multiple items are queued. The active item displays a progress bar; items waiting to start show
+"Waiting…". Long queues (such as a full season or show) scroll within the panel. Each item has
+its own **✕** cancel button — cancelling removes only that item and the next one starts
+automatically. The panel disappears when the queue is empty.
 
 The queue is in-memory only: closing or reloading the browser tab clears it.
 
@@ -118,8 +141,10 @@ disappears with no file and no error. (The app's own Download button sidesteps t
 the item to the app's native downloader, which only knows how to fetch original files.)
 
 The plugin detects the app and hands the download to your **system browser** instead, which
-saves it normally. The quality and codec picker works exactly as it does elsewhere; what
-changes after you pick a tier:
+saves it normally. (Batch downloads for entire seasons or shows are disabled in the Android app
+since they would launch a separate browser intent for every episode.) The quality and codec
+picker for individual movies and episodes works exactly as it does elsewhere; what changes after
+you pick a tier:
 
 - there is **no progress bar, queue or cancel button** — the transfer belongs to the browser,
   so track it in the browser's own downloads list;

@@ -106,6 +106,97 @@
         return `${Math.round(bitrate / 1000)} kbps`;
     }
 
+    function formatBytes(bytes) {
+        if (!bytes || bytes <= 0) return '';
+        const GB = 1024 * 1024 * 1024;
+        const MB = 1024 * 1024;
+        if (bytes >= GB) return `~${(bytes / GB).toFixed(1)} GB`;
+        return `~${Math.max(1, Math.round(bytes / MB))} MB`;
+    }
+
+    function getSourceMetrics(item) {
+        const source = item && item.MediaSources && item.MediaSources[0];
+        const mediaStreams = (source && Array.isArray(source.MediaStreams)) ? source.MediaStreams : [];
+        const videoStream = mediaStreams.find(s => s.Type === 'Video') || null;
+        const sourceRes = getSourceResolutionInfo(videoStream);
+        const rawSourceBitrate = Math.max(
+            (videoStream && videoStream.BitRate) || 0,
+            (source && source.Bitrate) || 0
+        );
+        const srcCodecFactor = sourceVideoCodecFactor(videoStream && videoStream.Codec);
+        const sourceH264Bitrate = rawSourceBitrate
+            ? Math.round(rawSourceBitrate / srcCodecFactor)
+            : 0;
+        return { source, mediaStreams, videoStream, sourceRes, rawSourceBitrate, sourceH264Bitrate };
+    }
+
+    function computeMatchedBitrate(metrics, targetFactor) {
+        if (!metrics || !metrics.rawSourceBitrate) return 0;
+        let matched = scaleBitrate(metrics.sourceH264Bitrate, targetFactor);
+        if (metrics.sourceRes) {
+            const minForRes = scaleBitrate(metrics.sourceRes.minH264Bitrate, targetFactor);
+            matched = metrics.rawSourceBitrate >= minForRes
+                ? Math.min(metrics.rawSourceBitrate, Math.max(matched, minForRes))
+                : metrics.rawSourceBitrate;
+        } else {
+            matched = Math.min(metrics.rawSourceBitrate, matched);
+        }
+        return matched;
+    }
+
+    function resolveEpisodeBitrate(metrics, mode, fixedBitrate, factor) {
+        if (mode === 'fixed') return fixedBitrate;
+        if (mode === 'matched') {
+            return computeMatchedBitrate(metrics, factor) || metrics.rawSourceBitrate || scaleBitrate(8_000_000, factor);
+        }
+        return metrics.rawSourceBitrate || scaleBitrate(8_000_000, factor);
+    }
+
+    function estimateEpisodeBytes(episode, bitrate) {
+        const durationSeconds = (episode && episode.RunTimeTicks ? episode.RunTimeTicks : 0) / 10_000_000;
+        return durationSeconds > 0 ? (bitrate * durationSeconds) / 8 : 0;
+    }
+
+    function formatBatchResolutionLabel(metricsList) {
+        const resList = metricsList.map(m => m && m.sourceRes).filter(Boolean);
+        if (resList.length === 0) return 'Original';
+        let min = resList[0];
+        let max = resList[0];
+        for (const res of resList) {
+            if (res.maxWidth < min.maxWidth) min = res;
+            if (res.maxWidth > max.maxWidth) max = res;
+        }
+        return min.label === max.label ? min.label : `${min.label}–${max.label}`;
+    }
+
+    function collectAudioLanguages(episodes) {
+        const seen = new Set();
+        const languages = [];
+        for (const ep of episodes) {
+            const source = ep && ep.MediaSources && ep.MediaSources[0];
+            const streams = (source && Array.isArray(source.MediaStreams)) ? source.MediaStreams : [];
+            for (const stream of streams) {
+                if (stream.Type !== 'Audio' || !stream.Language) continue;
+                const code = String(stream.Language).toLowerCase();
+                if (seen.has(code)) continue;
+                seen.add(code);
+                languages.push({ code, label: code.toUpperCase() });
+            }
+        }
+        return languages;
+    }
+
+    function resolveEpisodeAudioStreamIndex(episode, selectedLang) {
+        if (!selectedLang) return null;
+        const target = String(selectedLang).toLowerCase();
+        const source = episode && episode.MediaSources && episode.MediaSources[0];
+        const streams = (source && Array.isArray(source.MediaStreams)) ? source.MediaStreams : [];
+        const matches = streams.filter(s => s.Type === 'Audio' && s.Language && String(s.Language).toLowerCase() === target);
+        if (matches.length === 0) return null;
+        const match = matches.find(s => s.IsDefault) || matches[0];
+        return match ? match.Index : null;
+    }
+
     // --- i18n ---
 
     // Fallback strings used when strings fetch fails or locale is en-us.
@@ -113,9 +204,10 @@
         ChooseQuality: 'Choose quality',
         LoadingMediaInfo: 'Loading media info…',
         NoTranscodeOptions: 'No transcode options available.',
-        ItemNotTranscodable: 'Transcoded downloads are only available for movies and episodes.',
+        ItemNotTranscodable: 'Transcoded downloads are only available for movies, episodes, seasons, and shows.',
         Waiting: 'Waiting…',
         DownloadTranscode: 'Download (Transcode…)',
+        DownloadAllTranscode: 'Download all (Transcode…)',
         DownloadFailed: 'Download failed.',
         ChooseVideoCodec: 'Video codec',
         ChooseAudioCodec: 'Audio codec',
@@ -138,6 +230,17 @@
         KeepSourceResolution: 'Source resolution ({resolution})',
         OriginalBitrate: 'Original bitrate',
         MatchedQuality: 'Matched quality',
+        LoadingEpisodes: 'Loading episodes…',
+        NoEpisodesFound: 'No downloadable episodes found.',
+        BatchSummarySingle: '1 episode',
+        BatchSummarySeason: '{count} episodes',
+        BatchSummarySeries: '{seasons} seasons · {count} episodes',
+        IncludeSpecials: 'Include Specials ({count})',
+        AudioLanguage: 'Audio language',
+        DefaultPerEpisode: 'Default (per episode)',
+        BatchNotSupportedInAndroidApp: 'Downloading entire seasons or shows is not supported inside the Jellyfin Android app. Open Jellyfin in your browser or on a desktop instead.',
+        QueueHeader: 'Download queue ({count})',
+        CancelAll: 'Cancel all',
     };
 
     // Populated by initStrings(); null until loaded.
@@ -321,6 +424,13 @@
         if (!queueProcessing) processQueue();
     }
 
+    function enqueueMany(entries) {
+        if (!entries || entries.length === 0) return;
+        downloadQueue.push(...entries);
+        renderQueue();
+        if (!queueProcessing) processQueue();
+    }
+
     function removeFromQueue(id) {
         const idx = downloadQueue.findIndex(e => e.id === id);
         if (idx === -1) return;
@@ -330,7 +440,18 @@
         }
         downloadQueue.splice(idx, 1);
         renderQueue();
-        // If we cancelled the active item, processQueue will be called by the fetch .finally
+        // If we cancelled the active item, processQueue will continue in the loop
+    }
+
+    function clearQueue() {
+        const items = downloadQueue.splice(0, downloadQueue.length);
+        items.forEach((entry) => {
+            if (entry.status === 'active' && entry.abortController) {
+                entry.abortController.abort();
+            }
+            stopActiveEncoding(entry);
+        });
+        renderQueue();
     }
 
     async function processQueue() {
@@ -353,7 +474,7 @@
                 }
                 const blob = await readStream(response.body, entry.estimatedBytes, entry);
                 triggerBlobDownload(blob, entry.filename);
-                updateEntryProgress(entry, 1, entry.estimatedBytes);
+                updateEntryProgress(entry, 1, entry.estimatedBytes, entry.estimatedBytes > 0 ? null : entry.receivedBytes);
                 await new Promise(r => setTimeout(r, 1000));
             } catch (err) {
                 if (err.name !== 'AbortError') {
@@ -400,7 +521,7 @@
             chunks.push(value);
             received += value.byteLength;
             entry.receivedBytes = received;
-            updateEntryProgress(entry, received / estimatedBytes, estimatedBytes, received);
+            updateEntryProgress(entry, estimatedBytes > 0 ? received / estimatedBytes : 0, estimatedBytes, received);
         }
 
         // A transcode that dies on startup can still return 200 and then close the stream
@@ -419,8 +540,26 @@
         panel.id = 'qd-queue-panel';
         panel.style.cssText = 'display:none;position:fixed;bottom:16px;right:16px;background:#1a1a1a;border:1px solid #444;border-radius:6px;color:#fff;font-size:13px;min-width:320px;max-width:400px;z-index:9999;font-family:monospace;overflow:hidden;';
 
+        const header = document.createElement('div');
+        header.id = 'qd-queue-header';
+        header.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 14px;background:#222;border-bottom:1px solid #333;font-size:12px;color:#ccc;';
+
+        const title = document.createElement('span');
+        title.id = 'qd-queue-title';
+        header.appendChild(title);
+
+        const cancelAllBtn = document.createElement('button');
+        cancelAllBtn.id = 'qd-cancel-all-btn';
+        cancelAllBtn.type = 'button';
+        cancelAllBtn.style.cssText = 'padding:2px 8px;border-radius:4px;border:1px solid #666;background:#333;color:#fff;cursor:pointer;font-size:11px;font-family:inherit;display:none;flex-shrink:0;';
+        cancelAllBtn.addEventListener('click', clearQueue);
+        header.appendChild(cancelAllBtn);
+
+        panel.appendChild(header);
+
         const list = document.createElement('div');
         list.id = 'qd-queue-list';
+        list.style.cssText = 'max-height:50vh;overflow-y:auto;';
         panel.appendChild(list);
 
         document.body.appendChild(panel);
@@ -433,10 +572,21 @@
 
         if (downloadQueue.length === 0) {
             panel.style.display = 'none';
+            list.textContent = '';
             return;
         }
 
         panel.style.display = 'block';
+
+        const titleEl = document.getElementById('qd-queue-title');
+        if (titleEl) {
+            titleEl.textContent = t('QueueHeader').replace('{count}', downloadQueue.length);
+        }
+        const cancelAllBtn = document.getElementById('qd-cancel-all-btn');
+        if (cancelAllBtn) {
+            cancelAllBtn.textContent = t('CancelAll');
+            cancelAllBtn.style.display = downloadQueue.length > 1 ? 'inline-block' : 'none';
+        }
 
         // Remove rows for entries that are no longer in the queue
         Array.from(list.children).forEach(row => {
@@ -517,10 +667,16 @@
         const statusEl = document.getElementById(`qd-status-${entry.id}`);
         if (!fill || !statusEl) return;
 
+        const receivedMB = receivedBytes != null ? (receivedBytes / 1_048_576).toFixed(1) : null;
+        if (!estimatedBytes || estimatedBytes <= 0) {
+            fill.style.width = '100%';
+            statusEl.textContent = receivedMB != null ? `${receivedMB} MB` : '';
+            return;
+        }
+
         const pct = Math.min(Math.round(ratio * 100), 100);
         fill.style.width = pct + '%';
 
-        const receivedMB = receivedBytes != null ? (receivedBytes / 1_048_576).toFixed(1) : null;
         const estimatedMB = (estimatedBytes / 1_048_576).toFixed(1);
         statusEl.textContent = receivedMB != null
             ? `${receivedMB} MB / ~${estimatedMB} MB · ${pct}%`
@@ -858,11 +1014,46 @@
         return fetchItemMetadata(itemId);
     }
 
-    // A season, a series or a song has no video stream to re-encode. Jellyfin's own Download
-    // entry sits next to ours in the same sheet for those items, so the sheet alone is no
-    // guarantee that /Videos/{id}/stream.mp4 means anything — a season id makes the server
-    // throw while it resolves media sources. An absent MediaType is treated as playable so a
-    // sparse DTO never blocks a download that used to work.
+    function isBatchContainer(item) {
+        return !!item && (item.Type === 'Season' || item.Type === 'Series');
+    }
+
+    function fetchItemEpisodes(item) {
+        return new Promise((resolve) => {
+            getApiClient(0, 10, async (client) => {
+                try {
+                    const userId = client.getCurrentUserId();
+                    const token = client.accessToken();
+                    const baseUrl = client.serverAddress() || window.location.origin;
+                    let url;
+                    if (item.Type === 'Series') {
+                        url = `${baseUrl}/Shows/${encodeURIComponent(item.Id)}/Episodes?userId=${encodeURIComponent(userId)}&isMissing=false&fields=MediaSources,MediaStreams&api_key=${encodeURIComponent(token)}`;
+                    } else if (item.SeriesId) {
+                        url = `${baseUrl}/Shows/${encodeURIComponent(item.SeriesId)}/Episodes?seasonId=${encodeURIComponent(item.Id)}&userId=${encodeURIComponent(userId)}&isMissing=false&fields=MediaSources,MediaStreams&api_key=${encodeURIComponent(token)}`;
+                    } else {
+                        url = `${baseUrl}/Users/${encodeURIComponent(userId)}/Items?ParentId=${encodeURIComponent(item.Id)}&IncludeItemTypes=Episode&Recursive=true&isMissing=false&Fields=MediaSources,MediaStreams&SortBy=ParentIndexNumber,IndexNumber&api_key=${encodeURIComponent(token)}`;
+                    }
+                    const res = await fetch(url, { headers: getAuthHeaders(client) });
+                    if (!res.ok) {
+                        console.error('[TranscodeDownloader] Episode fetch failed: HTTP', res.status);
+                        resolve([]);
+                        return;
+                    }
+                    const payload = await res.json();
+                    const items = Array.isArray(readField(payload, 'Items')) ? readField(payload, 'Items') : [];
+                    const episodes = items.filter(ep => ep && ep.Id && !ep.IsFolder && ep.LocationType !== 'Virtual' && (!ep.MediaType || ep.MediaType === 'Video'));
+                    resolve(episodes);
+                } catch (err) {
+                    console.error('[TranscodeDownloader] Episode fetch failed:', err);
+                    resolve([]);
+                }
+            }, () => resolve([]));
+        });
+    }
+
+    // A season, a series or a song has no single video stream to re-encode (seasons and series
+    // are handled via isBatchContainer / renderBatchQualitySheet instead). An absent MediaType is
+    // treated as playable so a sparse DTO never blocks a download that used to work.
     function isTranscodable(item) {
         if (!item || item.IsFolder === true) return false;
         return !item.MediaType || item.MediaType === 'Video';
@@ -913,7 +1104,9 @@
         const itemId = takeContextMenuItemId() || extractItemId(window.location.hash);
         if (!itemId) return;
 
-        const transcodeBtn = makeMenuItem('video_settings', t('DownloadTranscode'), () => {
+        const isDownloadAll = downloadBtn.getAttribute('data-id') === 'downloadall';
+        const label = isDownloadAll ? t('DownloadAllTranscode') : t('DownloadTranscode');
+        const transcodeBtn = makeMenuItem('video_settings', label, () => {
             closeActiveSheet();
             showQualitySheet(itemId);
         });
@@ -1038,6 +1231,41 @@
         return wrap;
     }
 
+    function buildAudioLanguageRow(languages, selectedLang, onSelect) {
+        const wrap = document.createElement('div');
+        wrap.style.cssText = 'margin-bottom:10px;';
+
+        const title = document.createElement('div');
+        title.style.cssText = 'font-size:13px;font-weight:600;color:#fff;opacity:0.7;margin-bottom:6px;';
+        title.textContent = t('AudioLanguage');
+        wrap.appendChild(title);
+
+        const chips = document.createElement('div');
+        chips.style.cssText = 'display:flex;flex-wrap:wrap;gap:8px;';
+
+        const makeChip = (id, label, value) => {
+            const selected = selectedLang === value;
+            const chip = document.createElement('button');
+            chip.type = 'button';
+            chip.setAttribute('data-id', id);
+            chip.textContent = label;
+            chip.style.cssText = 'padding:6px 14px;border-radius:16px;font-size:13px;font-family:inherit;color:#fff;'
+                + `border:1px solid ${selected ? '#00a4dc' : '#444'};`
+                + `background:${selected ? 'rgba(0,164,220,0.2)' : 'transparent'};cursor:pointer;`;
+            chip.setAttribute('aria-pressed', selected ? 'true' : 'false');
+            chip.addEventListener('click', () => onSelect(value));
+            chips.appendChild(chip);
+        };
+
+        makeChip('qd-audiolang-default', t('DefaultPerEpisode'), null);
+        languages.forEach((lang) => {
+            makeChip(`qd-audiolang-${lang.code}`, lang.label, lang.code);
+        });
+
+        wrap.appendChild(chips);
+        return wrap;
+    }
+
     function showSaveDefaultPrompt(videoCodecId, audioCodecId, onSaveDefault, onJustOnce) {
         const vTag = codecLabel(VIDEO_CODECS, videoCodecId);
         const aTag = codecLabel(AUDIO_CODECS, audioCodecId);
@@ -1092,7 +1320,7 @@
         document.body.appendChild(scrim);
     }
 
-    function buildCodecSection(onCodecChange, audioStreams, getAudioStreamIndex, setAudioStreamIndex) {
+    function buildCodecSection(onCodecChange, audioStreams, getAudioStreamIndex, setAudioStreamIndex, audioLangOptions) {
         const section = document.createElement('div');
         section.style.cssText = 'padding:8px 20px 4px;';
 
@@ -1106,7 +1334,15 @@
             section.appendChild(buildCodecRow(VIDEO_CODECS, 'video', t('ChooseVideoCodec'), onSelect('video')));
             section.appendChild(buildCodecRow(AUDIO_CODECS, 'audio', t('ChooseAudioCodec'), onSelect('audio')));
 
-            if (audioStreams && audioStreams.length > 1) {
+            if (audioLangOptions) {
+                const languages = audioLangOptions.getLanguages();
+                if (languages.length > 1) {
+                    section.appendChild(buildAudioLanguageRow(languages, audioLangOptions.getSelected(), (lang) => {
+                        audioLangOptions.onSelect(lang);
+                        render();
+                    }));
+                }
+            } else if (audioStreams && audioStreams.length > 1) {
                 section.appendChild(buildAudioStreamRow(audioStreams, getAudioStreamIndex(), (idx) => {
                     setAudioStreamIndex(idx);
                     render();
@@ -1143,10 +1379,261 @@
         };
 
         render();
+        section._rerender = render;
         return section;
     }
 
     // --- Quality overlay ---
+
+    async function renderBatchQualitySheet(scrim, sheet, header, item) {
+        if (isAndroidAppWebView()) {
+            const notice = document.createElement('div');
+            notice.style.cssText = 'padding:16px 20px;color:#d0a24c;font-size:14px;line-height:1.45;';
+            notice.textContent = t('BatchNotSupportedInAndroidApp');
+            sheet.appendChild(notice);
+            return;
+        }
+
+        const loadingEl = document.createElement('div');
+        loadingEl.style.cssText = 'padding:16px 20px;color:#aaa;font-size:14px;';
+        loadingEl.textContent = t('LoadingEpisodes');
+        sheet.appendChild(loadingEl);
+
+        const allEpisodes = await fetchItemEpisodes(item);
+        if (!document.getElementById('qd-quality-sheet')) return;
+
+        loadingEl.remove();
+
+        if (allEpisodes.length === 0) {
+            const notice = document.createElement('div');
+            notice.style.cssText = 'padding:16px 20px;color:#aaa;font-size:14px;';
+            notice.textContent = t('NoEpisodesFound');
+            sheet.appendChild(notice);
+            return;
+        }
+
+        const regularEpisodes = allEpisodes.filter(ep => ep.ParentIndexNumber !== 0);
+        const specialEpisodes = allEpisodes.filter(ep => ep.ParentIndexNumber === 0);
+        const canToggleSpecials = item.Type === 'Series' && specialEpisodes.length > 0 && regularEpisodes.length > 0;
+        let includeSpecials = false;
+        let selectedAudioLang = null;
+
+        const getActiveEpisodes = () => (canToggleSpecials && !includeSpecials) ? regularEpisodes : allEpisodes;
+
+        const summaryEl = document.createElement('div');
+        summaryEl.style.cssText = 'padding:12px 20px 6px;border-bottom:1px solid #2a2a2a;';
+
+        const titleEl = document.createElement('div');
+        titleEl.style.cssText = 'font-size:15px;font-weight:600;color:#fff;margin-bottom:2px;';
+        titleEl.textContent = item.Type === 'Season' && item.SeriesName
+            ? `${item.SeriesName} — ${item.Name}`
+            : item.Name;
+        summaryEl.appendChild(titleEl);
+
+        const countEl = document.createElement('div');
+        countEl.style.cssText = 'font-size:12px;color:#aaa;';
+        summaryEl.appendChild(countEl);
+
+        let specialsChip = null;
+        const updateSummary = () => {
+            const active = getActiveEpisodes();
+            const seasonSet = new Set(active.map(ep => ep.ParentIndexNumber).filter(n => n != null));
+            if (active.length === 1) {
+                countEl.textContent = t('BatchSummarySingle');
+            } else if (item.Type === 'Series' && seasonSet.size > 1) {
+                countEl.textContent = t('BatchSummarySeries')
+                    .replace('{seasons}', seasonSet.size)
+                    .replace('{count}', active.length);
+            } else {
+                countEl.textContent = t('BatchSummarySeason').replace('{count}', active.length);
+            }
+            if (specialsChip) {
+                specialsChip.style.border = `1px solid ${includeSpecials ? '#00a4dc' : '#444'}`;
+                specialsChip.style.background = includeSpecials ? 'rgba(0,164,220,0.2)' : 'transparent';
+                specialsChip.setAttribute('aria-pressed', includeSpecials ? 'true' : 'false');
+            }
+        };
+
+        let codecSection = null;
+        const tierList = document.createElement('div');
+
+        const startBatchDownload = (mode, fixedBitrate) => {
+            const episodes = getActiveEpisodes().slice();
+            const videoCodec = selectedVideoCodec;
+            const audioCodec = selectedAudioCodec;
+            const audioLang = selectedAudioLang;
+
+            const executeDownload = () => {
+                scrim.remove();
+                onBatchTranscodeClick(episodes, mode, fixedBitrate, videoCodec, audioCodec, audioLang, item);
+            };
+
+            if (isCurrentSelectionDefault()) {
+                executeDownload();
+            } else {
+                showSaveDefaultPrompt(videoCodec, audioCodec, () => {
+                    saveCurrentCodecsAsDefault();
+                    executeDownload();
+                }, () => {
+                    executeDownload();
+                });
+            }
+        };
+
+        const renderTiers = () => {
+            tierList.textContent = '';
+            const factor = videoCodecFactor(selectedVideoCodec);
+            const activeEpisodes = getActiveEpisodes();
+            const episodeItems = activeEpisodes.map(ep => ({ ep, metrics: getSourceMetrics(ep) }));
+            const metricsList = episodeItems.map(x => x.metrics);
+
+            let maxRawBitrate = 0;
+            let highestRes = null;
+            for (const m of metricsList) {
+                if (m.rawSourceBitrate > maxRawBitrate) maxRawBitrate = m.rawSourceBitrate;
+                if (m.sourceRes && (!highestRes || m.sourceRes.maxWidth > highestRes.maxWidth)) {
+                    highestRes = m.sourceRes;
+                }
+            }
+
+            let hasOptions = false;
+            let ceilingBitrate = Infinity;
+
+            if (maxRawBitrate > 0) {
+                const resLabel = formatBatchResolutionLabel(metricsList);
+                const keepResTitle = t('KeepSourceResolution').replace('{resolution}', resLabel);
+
+                let totalMatchedBytes = 0;
+                let totalOriginalBytes = 0;
+                let sumMatchedBitrate = 0;
+                let sumOriginalBitrate = 0;
+                let countWithBitrate = 0;
+                let maxMatchedBitrate = 0;
+
+                for (const { ep, metrics } of episodeItems) {
+                    const matchedBr = resolveEpisodeBitrate(metrics, 'matched', 0, factor);
+                    const originalBr = resolveEpisodeBitrate(metrics, 'original', 0, factor);
+                    totalMatchedBytes += estimateEpisodeBytes(ep, matchedBr);
+                    totalOriginalBytes += estimateEpisodeBytes(ep, originalBr);
+                    if (metrics.rawSourceBitrate > 0) {
+                        const rawMatched = computeMatchedBitrate(metrics, factor) || metrics.rawSourceBitrate;
+                        sumMatchedBitrate += rawMatched;
+                        sumOriginalBitrate += metrics.rawSourceBitrate;
+                        if (rawMatched > maxMatchedBitrate) maxMatchedBitrate = rawMatched;
+                        countWithBitrate++;
+                    }
+                }
+
+                const avgMatchedBitrate = countWithBitrate > 0 ? sumMatchedBitrate / countWithBitrate : 0;
+                const avgOriginalBitrate = countWithBitrate > 0 ? sumOriginalBitrate / countWithBitrate : 0;
+                ceilingBitrate = Math.min(maxRawBitrate, maxMatchedBitrate || maxRawBitrate);
+
+                const matchedSize = formatBytes(totalMatchedBytes);
+                const originalSize = formatBytes(totalOriginalBytes);
+                const matchedSizeSuffix = matchedSize ? ` (${matchedSize})` : '';
+                const originalSizeSuffix = originalSize ? ` (${originalSize})` : '';
+
+                if (countWithBitrate > 0 && avgMatchedBitrate < avgOriginalBitrate * 0.92) {
+                    const matchedBtn = makeMenuItem(
+                        'high_quality',
+                        `${keepResTitle} · ${t('MatchedQuality')}${matchedSizeSuffix}`,
+                        () => startBatchDownload('matched', 0)
+                    );
+                    tierList.appendChild(matchedBtn);
+
+                    const origBtn = makeMenuItem(
+                        'high_quality',
+                        `${keepResTitle} · ${t('OriginalBitrate')}${originalSizeSuffix}`,
+                        () => startBatchDownload('original', 0)
+                    );
+                    tierList.appendChild(origBtn);
+                } else {
+                    const origBtn = makeMenuItem(
+                        'high_quality',
+                        `${keepResTitle} · ${t('OriginalBitrate')}${originalSizeSuffix}`,
+                        () => startBatchDownload('original', 0)
+                    );
+                    tierList.appendChild(origBtn);
+                }
+
+                const divider = document.createElement('div');
+                divider.style.cssText = 'height:1px;background:#2a2a2a;margin:4px 20px;';
+                tierList.appendChild(divider);
+                hasOptions = true;
+            }
+
+            for (const tier of QUALITY_TIERS) {
+                const bitrate = scaleBitrate(tier.bitrate, factor);
+                if (maxRawBitrate > 0 && bitrate >= ceilingBitrate) continue;
+                const effectiveRes = (highestRes && tier.maxWidth > highestRes.maxWidth)
+                    ? highestRes.label
+                    : tier.resolution;
+
+                let totalTierBytes = 0;
+                for (const { ep, metrics } of episodeItems) {
+                    const epBr = resolveEpisodeBitrate(metrics, 'fixed', bitrate, factor);
+                    totalTierBytes += estimateEpisodeBytes(ep, epBr);
+                }
+                const sizeText = formatBytes(totalTierBytes);
+                const sizeSuffix = sizeText ? ` (${sizeText})` : '';
+
+                const btn = makeMenuItem('video_settings', `${effectiveRes} · ${formatBitrate(bitrate)}${sizeSuffix}`, () => {
+                    startBatchDownload('fixed', bitrate);
+                });
+                tierList.appendChild(btn);
+                hasOptions = true;
+            }
+
+            if (!hasOptions) {
+                const empty = document.createElement('div');
+                empty.style.cssText = 'padding:16px 20px;color:#aaa;font-size:14px;';
+                empty.textContent = t('NoTranscodeOptions');
+                tierList.appendChild(empty);
+            }
+        };
+
+        if (canToggleSpecials) {
+            specialsChip = document.createElement('button');
+            specialsChip.type = 'button';
+            specialsChip.setAttribute('data-id', 'qd-include-specials');
+            specialsChip.textContent = t('IncludeSpecials').replace('{count}', specialEpisodes.length);
+            specialsChip.style.cssText = 'margin-top:8px;padding:5px 12px;border-radius:16px;font-size:12px;font-family:inherit;color:#fff;cursor:pointer;';
+            specialsChip.addEventListener('click', () => {
+                includeSpecials = !includeSpecials;
+                updateSummary();
+                const availableLangs = collectAudioLanguages(getActiveEpisodes());
+                if (selectedAudioLang && !availableLangs.some(l => l.code === selectedAudioLang)) {
+                    selectedAudioLang = null;
+                }
+                if (codecSection && typeof codecSection._rerender === 'function') {
+                    codecSection._rerender();
+                }
+                renderTiers();
+            });
+            summaryEl.appendChild(specialsChip);
+        }
+
+        updateSummary();
+        sheet.insertBefore(summaryEl, header);
+
+        if (codecCapabilitiesResolved) {
+            codecSection = buildCodecSection(
+                renderTiers,
+                null,
+                null,
+                null,
+                {
+                    getLanguages: () => collectAudioLanguages(getActiveEpisodes()),
+                    getSelected: () => selectedAudioLang,
+                    onSelect: (lang) => { selectedAudioLang = lang; },
+                }
+            );
+            sheet.insertBefore(codecSection, header);
+        }
+
+        renderTiers();
+        sheet.appendChild(tierList);
+    }
 
     async function showQualitySheet(itemId) {
         if (document.getElementById('qd-quality-sheet')) return;
@@ -1190,7 +1677,12 @@
 
         loadingEl.remove();
 
-        // A sheet can be opened for an item with nothing to transcode (a season, a series);
+        if (isBatchContainer(item)) {
+            await renderBatchQualitySheet(scrim, sheet, header, item);
+            return;
+        }
+
+        // A sheet can be opened for an item with nothing to transcode (a collection, a song);
         // saying so beats firing a request the server can only fail. A metadata fetch that
         // failed outright is reported as "no options" instead of a wrong claim about the type.
         if (!isTranscodable(item)) {
@@ -1201,22 +1693,11 @@
             return;
         }
 
-        const source = item && item.MediaSources && item.MediaSources[0];
-        const mediaStreams = (source && Array.isArray(source.MediaStreams)) ? source.MediaStreams : [];
-        const videoStream = mediaStreams.find(s => s.Type === 'Video') || null;
+        const metrics = getSourceMetrics(item);
+        const { mediaStreams, sourceRes, rawSourceBitrate } = metrics;
         const audioStreams = mediaStreams.filter(s => s.Type === 'Audio');
         const defaultAudioStream = audioStreams.find(s => s.IsDefault) || audioStreams[0];
         let selectedAudioStreamIndex = defaultAudioStream ? defaultAudioStream.Index : null;
-
-        const sourceRes = getSourceResolutionInfo(videoStream);
-        const rawSourceBitrate = Math.max(
-            (videoStream && videoStream.BitRate) || 0,
-            (source && source.Bitrate) || 0
-        );
-        const srcCodecFactor = sourceVideoCodecFactor(videoStream && videoStream.Codec);
-        const sourceH264Bitrate = rawSourceBitrate
-            ? Math.round(rawSourceBitrate / srcCodecFactor)
-            : 0;
 
         const tierList = document.createElement('div');
 
@@ -1251,16 +1732,7 @@
             if (rawSourceBitrate > 0) {
                 const resLabel = sourceRes ? sourceRes.label : 'Original';
                 const keepResTitle = t('KeepSourceResolution').replace('{resolution}', resLabel);
-
-                let matchedBitrate = scaleBitrate(sourceH264Bitrate, factor);
-                if (sourceRes) {
-                    const minForRes = scaleBitrate(sourceRes.minH264Bitrate, factor);
-                    matchedBitrate = rawSourceBitrate >= minForRes
-                        ? Math.min(rawSourceBitrate, Math.max(matchedBitrate, minForRes))
-                        : rawSourceBitrate;
-                } else {
-                    matchedBitrate = Math.min(rawSourceBitrate, matchedBitrate);
-                }
+                const matchedBitrate = computeMatchedBitrate(metrics, factor);
 
                 ceilingBitrate = Math.min(rawSourceBitrate, matchedBitrate);
 
@@ -1349,7 +1821,25 @@
         });
     }
 
-    function addToQueue(baseUrl, itemId, token, authHeaders, selectedBitrate, item, videoCodec, audioCodec, audioStreamIndex) {
+    function onBatchTranscodeClick(episodes, mode, fixedBitrate, videoCodec, audioCodec, audioLang, parentItem) {
+        if (!episodes || episodes.length === 0) return;
+        const fallbackSeriesName = parentItem && (parentItem.Type === 'Series' ? parentItem.Name : parentItem.SeriesName) || '';
+        const factor = videoCodecFactor(videoCodec);
+        getApiClient(0, 5, (client) => {
+            const token = client.accessToken();
+            const baseUrl = client.serverAddress() || window.location.origin;
+            const authHeaders = getAuthHeaders(client);
+            const entries = episodes.map((ep) => {
+                const metrics = getSourceMetrics(ep);
+                const bitrate = resolveEpisodeBitrate(metrics, mode, fixedBitrate, factor);
+                const audioStreamIndex = resolveEpisodeAudioStreamIndex(ep, audioLang);
+                return buildQueueEntry(baseUrl, ep.Id, token, authHeaders, bitrate, ep, videoCodec, audioCodec, audioStreamIndex, fallbackSeriesName);
+            });
+            enqueueMany(entries);
+        });
+    }
+
+    function buildQueueEntry(baseUrl, itemId, token, authHeaders, selectedBitrate, item, videoCodec, audioCodec, audioStreamIndex, fallbackSeriesName) {
         const source = item.MediaSources && item.MediaSources[0];
         const mediaSourceId = source && source.Id
             ? source.Id
@@ -1365,13 +1855,6 @@
         // A single codec is sent deliberately: a comma-separated list lets the server silently
         // downgrade while the UI still claims the codec the user picked.
         const url = `${baseUrl}/Videos/${itemId}/stream.mp4?MediaSourceId=${mediaSourceId}&VideoBitrate=${selectedBitrate}&VideoCodec=${videoCodec}&AudioCodec=${audioCodec}&MaxAudioChannels=2&allowVideoStreamCopy=false&allowAudioStreamCopy=false&Static=false&PlaySessionId=${playSessionId}&DeviceId=${encodeURIComponent(deviceId)}${audioStreamParam}&api_key=${token}`;
-        // Nothing below this point applies inside the Android app: there is no queue entry, no
-        // progress and no filename of ours once the browser owns the transfer.
-        if (isAndroidAppWebView()) {
-            handOffToBrowser(url, baseUrl, deviceId, playSessionId);
-            return;
-        }
-
         const stopUrl = buildStopUrl(baseUrl, deviceId, playSessionId, token);
 
         const videoTag = codecTag(VIDEO_CODECS, videoCodec);
@@ -1390,23 +1873,38 @@
         const pad = (n) => String(n).padStart(2, '0');
         let filename;
         if (item.Type === 'Movie') {
-            filename = `${item.Name} (${item.ProductionYear})${suffix}.mp4`;
+            filename = item.ProductionYear
+                ? `${item.Name} (${item.ProductionYear})${suffix}.mp4`
+                : `${item.Name}${suffix}.mp4`;
         } else if (item.Type === 'Episode') {
-            filename = `${item.SeriesName} S${pad(item.ParentIndexNumber)}E${pad(item.IndexNumber)} - ${item.Name}${suffix}.mp4`;
+            const series = item.SeriesName || fallbackSeriesName || '';
+            const hasSeason = item.ParentIndexNumber != null;
+            const hasEp = item.IndexNumber != null;
+            const code = hasSeason && hasEp
+                ? `S${pad(item.ParentIndexNumber)}E${pad(item.IndexNumber)}`
+                : hasEp
+                    ? `E${pad(item.IndexNumber)}`
+                    : '';
+            const prefix = [series, code].filter(Boolean).join(' ');
+            const title = item.Name || '';
+            const base = [prefix, title].filter(Boolean).join(' - ') || 'episode';
+            filename = `${base}${suffix}.mp4`;
         } else {
             filename = `download${suffix}.mp4`;
         }
 
-        const durationSeconds = item.RunTimeTicks / 10_000_000;
-        const estimatedBytes = (selectedBitrate * durationSeconds) / 8;
+        const durationSeconds = (item.RunTimeTicks || 0) / 10_000_000;
+        const estimatedBytes = durationSeconds > 0 ? (selectedBitrate * durationSeconds) / 8 : 0;
 
-        enqueue({
-            id: `${itemId}-${Date.now()}`,
+        return {
+            id: `${itemId}-${playSessionId}`,
             filename,
             estimatedBytes,
             url,
             stopUrl,
             authHeaders,
+            deviceId,
+            playSessionId,
             videoCodec,
             audioCodec,
             audioStreamIndex,
@@ -1414,7 +1912,18 @@
             receivedBytes: 0,
             abortController: null,
             status: 'waiting',
-        });
+        };
+    }
+
+    function addToQueue(baseUrl, itemId, token, authHeaders, selectedBitrate, item, videoCodec, audioCodec, audioStreamIndex) {
+        const entry = buildQueueEntry(baseUrl, itemId, token, authHeaders, selectedBitrate, item, videoCodec, audioCodec, audioStreamIndex);
+        // Nothing below this point applies inside the Android app: there is no queue entry, no
+        // progress and no filename of ours once the browser owns the transfer.
+        if (isAndroidAppWebView()) {
+            handOffToBrowser(entry.url, baseUrl, entry.deviceId, entry.playSessionId);
+            return;
+        }
+        enqueue(entry);
     }
 
     // Capture phase, so the trigger is recorded before Jellyfin's own handler opens the sheet.
@@ -1422,7 +1931,7 @@
     document.addEventListener('contextmenu', recordContextMenuTarget, true);
 
     const _menuObserver = new MutationObserver(() => {
-        const downloadBtn = document.querySelector('.actionSheetMenuItem[data-id="download"]');
+        const downloadBtn = document.querySelector('.actionSheetMenuItem[data-id="download"], .actionSheetMenuItem[data-id="downloadall"]');
         if (downloadBtn) injectMenuItems(downloadBtn);
     });
     _menuObserver.observe(document.body, { childList: true, subtree: true });
