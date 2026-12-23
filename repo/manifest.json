@@ -9,6 +9,14 @@
     "imageUrl": "https://raw.githubusercontent.com/zebra-beat/Jellyfin-Transcode-Downloader/main/logo.png",
     "versions": [
       {
+        "version": "1.0.30.0",
+        "changelog": "Add Download all (Transcode…) for entire seasons and shows: queues all episodes sequentially with per-episode source-resolution matching, total estimated size, audio language selector, Include Specials toggle, scrollable queue panel with Cancel all, and Android WebView guard.",
+        "targetAbi": "10.11.8.0",
+        "sourceUrl": "https://github.com/zebra-beat/Jellyfin-Transcode-Downloader/releases/download/v1.0.30/jellyfin-transcode-downloader_1.0.30.zip",
+        "checksum": "d7bd3ff49a77423daf977f26ae04f423",
+        "timestamp": "2026-12-23T12:32:47Z"
+      },
+      {
         "version": "1.0.29.0",
         "changelog": "Add Source resolution (Re-encode) options (Matched quality and Original bitrate) for keeping native 4K/1080p resolution when re-encoding across codecs (e.g. 4K HEVC to 4K AV1, 1080p Blu-ray to AV1), and align quality tiers with source resolution and Jellyfin normalizer thresholds.",
         "targetAbi": "10.11.8.0",
