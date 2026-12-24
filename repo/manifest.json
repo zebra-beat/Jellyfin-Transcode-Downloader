@@ -9,6 +9,14 @@
     "imageUrl": "https://raw.githubusercontent.com/zebra-beat/Jellyfin-Transcode-Downloader/main/logo.png",
     "versions": [
       {
+        "version": "1.0.32.0",
+        "changelog": "Fix missing Download all button on Series pages: add a direct download icon button in the Series/Season action bar next to More, inspect all actionSheetScroller containers with a fallback injection path for item context menus lacking native downloadall, and extract item IDs robustly across hash/search/path routes.",
+        "targetAbi": "10.11.8.0",
+        "sourceUrl": "https://github.com/zebra-beat/Jellyfin-Transcode-Downloader/releases/download/v1.0.32/jellyfin-transcode-downloader_1.0.32.zip",
+        "checksum": "59365612603efa1a3af328172b4aa0b7",
+        "timestamp": "2026-12-24T02:12:08Z"
+      },
+      {
         "version": "1.0.31.0",
         "changelog": "Add Single ZIP (Background) save mode for season and show downloads: server-side background transcoding writes all episodes into one uncompressed ZIP64 archive (with Season/Specials folders for multi-season shows), restores live progress across tab reloads, auto-downloads one .zip when ready, keeps a Save ZIP button for 2 hours, adds Android app support for Single ZIP, and keeps Individual files mode optional.",
         "targetAbi": "10.11.8.0",
