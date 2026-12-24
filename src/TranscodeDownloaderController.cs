@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
+using System.Threading.Tasks;
 using MediaBrowser.Common.Configuration;
 using MediaBrowser.Controller.MediaEncoding;
 using MediaBrowser.Model.Configuration;
@@ -52,15 +53,18 @@ namespace Jellyfin.Plugin.TranscodeDownloader
 
         private readonly IMediaEncoder _mediaEncoder;
         private readonly IConfigurationManager _configurationManager;
+        private readonly BatchTranscodeManager _batchManager;
         private readonly ILogger<TranscodeDownloaderController> _logger;
 
         public TranscodeDownloaderController(
             IMediaEncoder mediaEncoder,
             IConfigurationManager configurationManager,
+            BatchTranscodeManager batchManager,
             ILogger<TranscodeDownloaderController> logger)
         {
             _mediaEncoder = mediaEncoder;
             _configurationManager = configurationManager;
+            _batchManager = batchManager;
             _logger = logger;
         }
 
@@ -134,6 +138,146 @@ namespace Jellyfin.Plugin.TranscodeDownloader
             }
 
             return result;
+        }
+
+        /// <summary>
+        /// POST /TranscodeDownloader/BatchJobs — queues a background server-side batch transcode
+        /// job that writes all completed episodes into one uncompressed ZIP64 archive.
+        /// </summary>
+        [HttpPost("BatchJobs")]
+        [Authorize]
+        [ProducesResponseType(StatusCodes.Status200OK)]
+        [ProducesResponseType(StatusCodes.Status400BadRequest)]
+        [ProducesResponseType(StatusCodes.Status401Unauthorized)]
+        [Produces("application/json")]
+        public ActionResult<BatchJobStatusDto> CreateBatchJob([FromBody] CreateBatchJobRequest request)
+        {
+            var authToken = ResolveAuthToken();
+            if (string.IsNullOrWhiteSpace(authToken))
+            {
+                return Unauthorized(new { error = "Authentication token missing from request." });
+            }
+
+            var ownerUserId = ResolveOwnerUserId();
+            try
+            {
+                return Ok(_batchManager.CreateJob(ownerUserId, authToken, request));
+            }
+            catch (ArgumentException ex)
+            {
+                return BadRequest(new { error = ex.Message });
+            }
+            catch (InvalidOperationException ex)
+            {
+                return BadRequest(new { error = ex.Message });
+            }
+        }
+
+        /// <summary>
+        /// GET /TranscodeDownloader/BatchJobs — lists batch ZIP jobs belonging to the caller.
+        /// </summary>
+        [HttpGet("BatchJobs")]
+        [Authorize]
+        [ProducesResponseType(StatusCodes.Status200OK)]
+        [Produces("application/json")]
+        public ActionResult<IReadOnlyList<BatchJobStatusDto>> GetBatchJobs()
+        {
+            return Ok(_batchManager.GetJobsForUser(ResolveOwnerUserId()));
+        }
+
+        /// <summary>
+        /// GET /TranscodeDownloader/BatchJobs/{jobId} — gets status of a single batch ZIP job.
+        /// </summary>
+        [HttpGet("BatchJobs/{jobId}")]
+        [Authorize]
+        [ProducesResponseType(StatusCodes.Status200OK)]
+        [ProducesResponseType(StatusCodes.Status404NotFound)]
+        [Produces("application/json")]
+        public ActionResult<BatchJobStatusDto> GetBatchJob(string jobId)
+        {
+            var job = _batchManager.GetJobForUser(jobId, ResolveOwnerUserId());
+            if (job is null) return NotFound();
+            return Ok(job);
+        }
+
+        /// <summary>
+        /// DELETE /TranscodeDownloader/BatchJobs/{jobId} — cancels and deletes a batch ZIP job.
+        /// </summary>
+        [HttpDelete("BatchJobs/{jobId}")]
+        [Authorize]
+        [ProducesResponseType(StatusCodes.Status204NoContent)]
+        [ProducesResponseType(StatusCodes.Status404NotFound)]
+        public ActionResult DeleteBatchJob(string jobId)
+        {
+            if (!_batchManager.TryDeleteJob(jobId, ResolveOwnerUserId()))
+            {
+                return NotFound();
+            }
+
+            return NoContent();
+        }
+
+        /// <summary>
+        /// GET /TranscodeDownloader/BatchJobs/{jobId}/Download — streams the completed ZIP archive
+        /// via native browser download. Authorized by a per-job 256-bit download token so direct
+        /// browser links work without Jellyfin 12.2+ header requirements.
+        /// </summary>
+        [HttpGet("BatchJobs/{jobId}/Download")]
+        [AllowAnonymous]
+        [ProducesResponseType(StatusCodes.Status200OK)]
+        [ProducesResponseType(StatusCodes.Status404NotFound)]
+        public ActionResult DownloadBatchJob(string jobId, [FromQuery] string? token)
+        {
+            if (!_batchManager.TryAcquireDownload(jobId, token, out var zipPath, out var zipFileName, out var release))
+            {
+                return NotFound();
+            }
+
+            Response.OnCompleted(() =>
+            {
+                release();
+                return Task.CompletedTask;
+            });
+
+            return PhysicalFile(zipPath, "application/zip", zipFileName, enableRangeProcessing: true);
+        }
+
+        private string ResolveOwnerUserId()
+        {
+            var claim = User.Claims.FirstOrDefault(c =>
+                string.Equals(c.Type, "Jellyfin-UserId", StringComparison.OrdinalIgnoreCase))?.Value;
+            if (!string.IsNullOrWhiteSpace(claim))
+            {
+                return claim;
+            }
+
+            return !string.IsNullOrWhiteSpace(User.Identity?.Name)
+                ? User.Identity.Name
+                : "anonymous";
+        }
+
+        private string? ResolveAuthToken()
+        {
+            var claim = User.Claims.FirstOrDefault(c =>
+                string.Equals(c.Type, "Jellyfin-Token", StringComparison.OrdinalIgnoreCase))?.Value;
+            if (!string.IsNullOrWhiteSpace(claim))
+            {
+                return claim;
+            }
+
+            var header = Request.Headers["X-Emby-Token"].FirstOrDefault();
+            if (!string.IsNullOrWhiteSpace(header))
+            {
+                return header;
+            }
+
+            var query = Request.Query["api_key"].FirstOrDefault();
+            if (!string.IsNullOrWhiteSpace(query))
+            {
+                return query;
+            }
+
+            return null;
         }
 
         /// <summary>

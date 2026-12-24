@@ -40,6 +40,24 @@
 
     const STORAGE_VIDEO_CODEC = 'transcodeDownloader.videoCodec';
     const STORAGE_AUDIO_CODEC = 'transcodeDownloader.audioCodec';
+    const STORAGE_BATCH_MODE = 'transcodeDownloader.batchMode';
+
+    function getSavedBatchMode() {
+        try {
+            const val = window.localStorage.getItem(STORAGE_BATCH_MODE);
+            return val === 'individual' ? 'individual' : 'zip';
+        } catch (_) {
+            return 'zip';
+        }
+    }
+
+    function saveBatchMode(mode) {
+        try {
+            window.localStorage.setItem(STORAGE_BATCH_MODE, mode === 'individual' ? 'individual' : 'zip');
+        } catch (_) {
+            // localStorage unavailable — selection won't persist.
+        }
+    }
 
     let selectedVideoCodec = DEFAULT_VIDEO_CODEC;
     let selectedAudioCodec = DEFAULT_AUDIO_CODEC;
@@ -241,6 +259,19 @@
         BatchNotSupportedInAndroidApp: 'Downloading entire seasons or shows is not supported inside the Jellyfin Android app. Open Jellyfin in your browser or on a desktop instead.',
         QueueHeader: 'Download queue ({count})',
         CancelAll: 'Cancel all',
+        BatchDownloadMode: 'Save as',
+        BatchModeZip: 'Single ZIP (Background)',
+        BatchModeIndividual: 'Individual files',
+        BatchModeZipHint: 'Transcodes in the background on the server and saves all episodes in one .zip file.',
+        BatchModeAndroidZipHint: 'Individual files are not supported in the Jellyfin Android app; Single ZIP runs on the server and downloads via your browser.',
+        BatchZipStarting: 'Starting background ZIP…',
+        BatchZipQueued: 'Queued (0 / {total} episodes)',
+        BatchZipTranscoding: 'Transcoding {current} / {total} · {episode}',
+        BatchZipReady: 'Ready · {completed} / {total} episodes ({size})',
+        BatchZipReadyPartial: 'Ready · {completed} / {total} episodes ({failed} failed) · {size}',
+        BatchZipFailed: 'Background ZIP failed.',
+        BatchZipStartFailed: 'Could not start background ZIP ({status}).',
+        SaveZipBtn: 'Save ZIP',
     };
 
     // Populated by initStrings(); null until loaded.
@@ -315,6 +346,9 @@
     // Each entry: { id, filename, estimatedBytes, url, stopUrl, abortController, status: 'waiting'|'active' }
     const downloadQueue = [];
     let queueProcessing = false;
+    let serverBatchJobs = [];
+    let serverBatchPollTimer = null;
+    const autoDownloadedBatchJobs = new Set();
 
     function randomId() {
         const bytes = new Uint8Array(16);
@@ -451,6 +485,8 @@
             }
             stopActiveEncoding(entry);
         });
+        const jobsToCancel = serverBatchJobs.slice();
+        jobsToCancel.forEach(job => deleteServerBatchJob(job.jobId));
         renderQueue();
     }
 
@@ -570,7 +606,8 @@
         const list = document.getElementById('qd-queue-list');
         if (!panel || !list) return;
 
-        if (downloadQueue.length === 0) {
+        const totalCount = downloadQueue.length + serverBatchJobs.length;
+        if (totalCount === 0) {
             panel.style.display = 'none';
             list.textContent = '';
             return;
@@ -580,22 +617,150 @@
 
         const titleEl = document.getElementById('qd-queue-title');
         if (titleEl) {
-            titleEl.textContent = t('QueueHeader').replace('{count}', downloadQueue.length);
+            titleEl.textContent = t('QueueHeader').replace('{count}', totalCount);
         }
         const cancelAllBtn = document.getElementById('qd-cancel-all-btn');
         if (cancelAllBtn) {
             cancelAllBtn.textContent = t('CancelAll');
-            cancelAllBtn.style.display = downloadQueue.length > 1 ? 'inline-block' : 'none';
+            cancelAllBtn.style.display = totalCount > 1 ? 'inline-block' : 'none';
         }
 
-        // Remove rows for entries that are no longer in the queue
+        // Remove rows for entries and batch jobs that are no longer active
         Array.from(list.children).forEach(row => {
             const entryId = row.dataset.entryId;
-            if (!downloadQueue.find(e => e.id === entryId)) row.remove();
+            const batchJobId = row.dataset.batchJobId;
+            if (entryId && !downloadQueue.find(e => e.id === entryId)) row.remove();
+            if (batchJobId && !serverBatchJobs.find(j => j.jobId === batchJobId)) row.remove();
         });
 
-        // Add rows for new entries and update status of existing ones
+        // Render server-side background batch ZIP jobs at the top
+        serverBatchJobs.forEach((job, i) => {
+            let row = list.querySelector(`[data-batch-job-id="${job.jobId}"]`);
+            if (!row) {
+                row = document.createElement('div');
+                row.dataset.batchJobId = job.jobId;
+                row.style.cssText = 'padding:10px 14px;border-bottom:1px solid #2a2a2a;';
+
+                const top = document.createElement('div');
+                top.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px;';
+
+                const name = document.createElement('div');
+                name.className = 'qd-batch-name';
+                name.style.cssText = 'flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:bold;';
+                top.appendChild(name);
+
+                const cancelBtn = document.createElement('button');
+                cancelBtn.type = 'button';
+                cancelBtn.textContent = '✕';
+                cancelBtn.style.cssText = 'padding:2px 8px;border-radius:4px;border:1px solid #666;background:#333;color:#fff;cursor:pointer;font-size:12px;flex-shrink:0;';
+                cancelBtn.addEventListener('click', () => deleteServerBatchJob(job.jobId));
+                top.appendChild(cancelBtn);
+                row.appendChild(top);
+
+                const meta = document.createElement('div');
+                meta.className = 'qd-batch-meta';
+                meta.style.cssText = 'font-size:11px;color:#888;margin-bottom:4px;';
+                row.appendChild(meta);
+
+                const track = document.createElement('div');
+                track.className = 'qd-batch-track';
+                track.style.cssText = 'height:5px;background:#333;border-radius:3px;margin-bottom:4px;';
+                const fill = document.createElement('div');
+                fill.className = 'qd-batch-fill';
+                fill.style.cssText = 'height:100%;width:0%;background:#00a4dc;border-radius:3px;transition:width 0.2s;';
+                track.appendChild(fill);
+                row.appendChild(track);
+
+                const statusEl = document.createElement('div');
+                statusEl.className = 'qd-batch-status';
+                statusEl.style.cssText = 'font-size:12px;color:#aaa;';
+                row.appendChild(statusEl);
+
+                const saveBtn = document.createElement('button');
+                saveBtn.type = 'button';
+                saveBtn.className = 'qd-batch-save-btn';
+                saveBtn.style.cssText = 'display:none;margin-top:6px;background:#00a4dc;color:#fff;border:none;padding:5px 12px;border-radius:4px;font-size:12px;font-weight:600;cursor:pointer;font-family:inherit;';
+                saveBtn.addEventListener('click', () => {
+                    const current = serverBatchJobs.find(j => j.jobId === job.jobId);
+                    if (current) saveBatchZip(current);
+                });
+                row.appendChild(saveBtn);
+
+                const sibling = list.children[i];
+                if (sibling) list.insertBefore(row, sibling);
+                else list.appendChild(row);
+            }
+
+            const nameEl = row.querySelector('.qd-batch-name');
+            if (nameEl) nameEl.textContent = `📦 ${job.title}`;
+            const metaEl = row.querySelector('.qd-batch-meta');
+            if (metaEl) {
+                metaEl.textContent = job.codecLabel || '';
+                metaEl.style.display = job.codecLabel ? 'block' : 'none';
+            }
+
+            const track = row.querySelector('.qd-batch-track');
+            const fill = row.querySelector('.qd-batch-fill');
+            const statusEl = row.querySelector('.qd-batch-status');
+            const saveBtn = row.querySelector('.qd-batch-save-btn');
+            if (saveBtn) saveBtn.textContent = `⬇ ${t('SaveZipBtn')}`;
+
+            const total = Math.max(1, job.totalEpisodes || 0);
+            if (job.status === 'queued') {
+                if (track) track.style.display = 'block';
+                if (fill) { fill.style.width = '0%'; fill.style.background = '#00a4dc'; }
+                if (statusEl) {
+                    statusEl.style.color = '#888';
+                    statusEl.textContent = t('BatchZipQueued').replace('{total}', job.totalEpisodes);
+                }
+                if (saveBtn) saveBtn.style.display = 'none';
+            } else if (job.status === 'running') {
+                const epFrac = job.currentEpisodeEstimatedBytes > 0
+                    ? Math.min(job.currentEpisodeBytes / job.currentEpisodeEstimatedBytes, 0.99)
+                    : 0;
+                const pct = Math.min(100, Math.round(((job.completedEpisodes + job.failedEpisodes + epFrac) / total) * 100));
+                if (track) track.style.display = 'block';
+                if (fill) { fill.style.width = pct + '%'; fill.style.background = '#00a4dc'; }
+                if (statusEl) {
+                    statusEl.style.color = '#aaa';
+                    const epMB = job.currentEpisodeBytes > 0 ? ` (${(job.currentEpisodeBytes / 1_048_576).toFixed(1)} MB)` : '';
+                    statusEl.textContent = t('BatchZipTranscoding')
+                        .replace('{current}', job.currentEpisodeIndex || (job.completedEpisodes + job.failedEpisodes + 1))
+                        .replace('{total}', job.totalEpisodes)
+                        .replace('{episode}', job.currentEpisodeName || '') + epMB;
+                }
+                if (saveBtn) saveBtn.style.display = 'none';
+            } else if (job.status === 'completed') {
+                if (track) track.style.display = 'block';
+                if (fill) { fill.style.width = '100%'; fill.style.background = '#4caf50'; }
+                const sizeText = formatBytes(job.zipSizeBytes || job.totalBytesWritten) || '0 MB';
+                if (statusEl) {
+                    statusEl.style.color = '#81c784';
+                    statusEl.textContent = job.failedEpisodes > 0
+                        ? t('BatchZipReadyPartial')
+                            .replace('{completed}', job.completedEpisodes)
+                            .replace('{total}', job.totalEpisodes)
+                            .replace('{failed}', job.failedEpisodes)
+                            .replace('{size}', sizeText)
+                        : t('BatchZipReady')
+                            .replace('{completed}', job.completedEpisodes)
+                            .replace('{total}', job.totalEpisodes)
+                            .replace('{size}', sizeText);
+                }
+                if (saveBtn) saveBtn.style.display = job.downloadToken ? 'inline-block' : 'none';
+            } else {
+                if (track) track.style.display = 'none';
+                if (statusEl) {
+                    statusEl.style.color = '#e57373';
+                    statusEl.textContent = job.errorMessage || t('BatchZipFailed');
+                }
+                if (saveBtn) saveBtn.style.display = 'none';
+            }
+        });
+
+        // Add rows for new local queue entries and update status of existing ones
         downloadQueue.forEach((entry, i) => {
+            const listIndex = serverBatchJobs.length + i;
             let row = list.querySelector(`[data-entry-id="${entry.id}"]`);
 
             if (!row) {
@@ -644,7 +809,7 @@
                 row.appendChild(statusEl);
 
                 // Insert at correct position
-                const sibling = list.children[i];
+                const sibling = list.children[listIndex];
                 if (sibling) list.insertBefore(row, sibling);
                 else list.appendChild(row);
             }
@@ -749,6 +914,16 @@
         a.click();
         document.body.removeChild(a);
         setTimeout(() => URL.revokeObjectURL(url), 60_000);
+    }
+
+    function triggerUrlDownload(url, filename) {
+        const a = document.createElement('a');
+        a.href = url;
+        if (filename) a.download = filename;
+        a.style.display = 'none';
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
     }
 
     // --- Item metadata ---
@@ -1385,14 +1560,59 @@
 
     // --- Quality overlay ---
 
-    async function renderBatchQualitySheet(scrim, sheet, header, item) {
-        if (isAndroidAppWebView()) {
-            const notice = document.createElement('div');
-            notice.style.cssText = 'padding:16px 20px;color:#d0a24c;font-size:14px;line-height:1.45;';
-            notice.textContent = t('BatchNotSupportedInAndroidApp');
-            sheet.appendChild(notice);
-            return;
+    function buildBatchModeRow(selectedMode, isAndroid, onSelect) {
+        const wrap = document.createElement('div');
+        wrap.style.cssText = 'padding:8px 20px 6px;border-bottom:1px solid #2a2a2a;';
+
+        const title = document.createElement('div');
+        title.style.cssText = 'font-size:13px;font-weight:600;color:#fff;opacity:0.7;margin-bottom:6px;';
+        title.textContent = t('BatchDownloadMode');
+        wrap.appendChild(title);
+
+        const chips = document.createElement('div');
+        chips.style.cssText = 'display:flex;flex-wrap:wrap;gap:8px;';
+
+        const makeChip = (id, label, value, disabled) => {
+            const selected = selectedMode === value;
+            const chip = document.createElement('button');
+            chip.type = 'button';
+            chip.setAttribute('data-id', id);
+            chip.textContent = label;
+            chip.style.cssText = 'padding:6px 14px;border-radius:16px;font-size:13px;font-family:inherit;color:#fff;'
+                + `border:1px solid ${selected ? '#00a4dc' : '#444'};`
+                + `background:${selected ? 'rgba(0,164,220,0.2)' : 'transparent'};`
+                + (disabled ? 'opacity:0.4;cursor:not-allowed;' : 'cursor:pointer;');
+            if (disabled) {
+                chip.disabled = true;
+            } else {
+                chip.setAttribute('aria-pressed', selected ? 'true' : 'false');
+                chip.addEventListener('click', () => onSelect(value));
+            }
+            chips.appendChild(chip);
+        };
+
+        makeChip('qd-batch-mode-zip', t('BatchModeZip'), 'zip', false);
+        makeChip('qd-batch-mode-individual', t('BatchModeIndividual'), 'individual', isAndroid);
+        wrap.appendChild(chips);
+
+        if (isAndroid) {
+            const hint = document.createElement('div');
+            hint.style.cssText = 'font-size:12px;color:#d0a24c;margin-top:6px;line-height:1.35;';
+            hint.textContent = t('BatchModeAndroidZipHint');
+            wrap.appendChild(hint);
+        } else if (selectedMode === 'zip') {
+            const hint = document.createElement('div');
+            hint.style.cssText = 'font-size:12px;color:#aaa;margin-top:6px;line-height:1.35;';
+            hint.textContent = t('BatchModeZipHint');
+            wrap.appendChild(hint);
         }
+
+        return wrap;
+    }
+
+    async function renderBatchQualitySheet(scrim, sheet, header, item) {
+        const isAndroid = isAndroidAppWebView();
+        let selectedBatchMode = isAndroid ? 'zip' : getSavedBatchMode();
 
         const loadingEl = document.createElement('div');
         loadingEl.style.cssText = 'padding:16px 20px;color:#aaa;font-size:14px;';
@@ -1462,10 +1682,15 @@
             const videoCodec = selectedVideoCodec;
             const audioCodec = selectedAudioCodec;
             const audioLang = selectedAudioLang;
+            const batchMode = selectedBatchMode;
 
             const executeDownload = () => {
                 scrim.remove();
-                onBatchTranscodeClick(episodes, mode, fixedBitrate, videoCodec, audioCodec, audioLang, item);
+                if (batchMode === 'zip') {
+                    onBatchZipClick(episodes, mode, fixedBitrate, videoCodec, audioCodec, audioLang, item);
+                } else {
+                    onBatchTranscodeClick(episodes, mode, fixedBitrate, videoCodec, audioCodec, audioLang, item);
+                }
             };
 
             if (isCurrentSelectionDefault()) {
@@ -1630,6 +1855,18 @@
             );
             sheet.insertBefore(codecSection, header);
         }
+
+        const modeRowHolder = document.createElement('div');
+        const renderModeRow = () => {
+            modeRowHolder.textContent = '';
+            modeRowHolder.appendChild(buildBatchModeRow(selectedBatchMode, isAndroid, (nextMode) => {
+                selectedBatchMode = nextMode;
+                if (!isAndroid) saveBatchMode(nextMode);
+                renderModeRow();
+            }));
+        };
+        renderModeRow();
+        sheet.insertBefore(modeRowHolder, header);
 
         renderTiers();
         sheet.appendChild(tierList);
@@ -1839,6 +2076,269 @@
         });
     }
 
+    function formatEpisodeFilename(item, suffix, fallbackSeriesName) {
+        const pad = (n) => String(n).padStart(2, '0');
+        if (item.Type === 'Movie') {
+            return item.ProductionYear
+                ? `${item.Name} (${item.ProductionYear})${suffix}.mp4`
+                : `${item.Name}${suffix}.mp4`;
+        }
+        if (item.Type === 'Episode') {
+            const series = item.SeriesName || fallbackSeriesName || '';
+            const hasSeason = item.ParentIndexNumber != null;
+            const hasEp = item.IndexNumber != null;
+            const code = hasSeason && hasEp
+                ? `S${pad(item.ParentIndexNumber)}E${pad(item.IndexNumber)}`
+                : hasEp
+                    ? `E${pad(item.IndexNumber)}`
+                    : '';
+            const prefix = [series, code].filter(Boolean).join(' ');
+            const title = item.Name || '';
+            const base = [prefix, title].filter(Boolean).join(' - ') || 'episode';
+            return `${base}${suffix}.mp4`;
+        }
+        return `download${suffix}.mp4`;
+    }
+
+    function buildZipEntryPath(episode, filename, isMultiSeason) {
+        if (!isMultiSeason) return filename;
+        const pad = (n) => String(n).padStart(2, '0');
+        if (episode && episode.ParentIndexNumber === 0) return `Specials/${filename}`;
+        if (episode && episode.ParentIndexNumber != null) {
+            return `Season ${pad(episode.ParentIndexNumber)}/${filename}`;
+        }
+        return filename;
+    }
+
+    function buildBatchZipFileName(parentItem, mode, fixedBitrate, videoCodec, audioCodec, audioLang) {
+        const videoTag = codecTag(VIDEO_CODECS, videoCodec);
+        const audioTag = codecTag(AUDIO_CODECS, audioCodec);
+        const langTag = audioLang ? ` ${String(audioLang).toUpperCase()}` : '';
+        const qualityTag = mode === 'fixed'
+            ? formatBitrate(fixedBitrate).replace(' ', '')
+            : (mode === 'matched' ? 'Source' : 'Original');
+        const baseName = parentItem && parentItem.Type === 'Season' && parentItem.SeriesName
+            ? `${parentItem.SeriesName} - ${parentItem.Name}`
+            : ((parentItem && parentItem.Name) || 'Show');
+        return `${baseName} [${videoTag} ${qualityTag} ${audioTag}${langTag}].zip`;
+    }
+
+    function readBatchJobDto(raw) {
+        if (!raw) return null;
+        return {
+            jobId: readField(raw, 'JobId') || '',
+            title: readField(raw, 'Title') || '',
+            zipFileName: readField(raw, 'ZipFileName') || 'transcode-batch.zip',
+            codecLabel: readField(raw, 'CodecLabel') || '',
+            status: String(readField(raw, 'Status') || 'queued').toLowerCase(),
+            totalEpisodes: readField(raw, 'TotalEpisodes') || 0,
+            completedEpisodes: readField(raw, 'CompletedEpisodes') || 0,
+            failedEpisodes: readField(raw, 'FailedEpisodes') || 0,
+            currentEpisodeIndex: readField(raw, 'CurrentEpisodeIndex') || 0,
+            currentEpisodeName: readField(raw, 'CurrentEpisodeName') || '',
+            currentEpisodeBytes: readField(raw, 'CurrentEpisodeBytes') || 0,
+            currentEpisodeEstimatedBytes: readField(raw, 'CurrentEpisodeEstimatedBytes') || 0,
+            totalBytesWritten: readField(raw, 'TotalBytesWritten') || 0,
+            totalEstimatedBytes: readField(raw, 'TotalEstimatedBytes') || 0,
+            zipSizeBytes: readField(raw, 'ZipSizeBytes') || 0,
+            downloadToken: readField(raw, 'DownloadToken') || null,
+            errorMessage: readField(raw, 'ErrorMessage') || null,
+            createdAtUtc: readField(raw, 'CreatedAtUtc') || '',
+            completedAtUtc: readField(raw, 'CompletedAtUtc') || null,
+        };
+    }
+
+    function upsertServerBatchJob(job) {
+        if (!job || !job.jobId) return;
+        const idx = serverBatchJobs.findIndex(j => j.jobId === job.jobId);
+        if (idx >= 0) serverBatchJobs[idx] = job;
+        else serverBatchJobs.unshift(job);
+        serverBatchJobs.sort((a, b) => String(b.createdAtUtc).localeCompare(String(a.createdAtUtc)));
+    }
+
+    function saveBatchZip(job) {
+        if (!job || !job.jobId || !job.downloadToken) return;
+        getApiClient(0, 5, (client) => {
+            const baseUrl = client.serverAddress() || window.location.origin;
+            const url = `${baseUrl}/TranscodeDownloader/BatchJobs/${encodeURIComponent(job.jobId)}/Download?token=${encodeURIComponent(job.downloadToken)}`;
+            if (isAndroidAppWebView()) {
+                try {
+                    window.NativeShell.openUrl(url);
+                    showTransientNotice(t('BrowserHandoffStarted'));
+                } catch (err) {
+                    console.error('[TranscodeDownloader] batch ZIP browser handoff failed:', err);
+                    showTransientNotice(t('BrowserHandoffFailed'));
+                }
+            } else {
+                triggerUrlDownload(url, job.zipFileName);
+            }
+        });
+    }
+
+    function hasActiveServerBatchJobs() {
+        return serverBatchJobs.some(j => j.status === 'queued' || j.status === 'running');
+    }
+
+    function startServerBatchPolling() {
+        if (serverBatchPollTimer) return;
+        serverBatchPollTimer = setInterval(() => {
+            if (!hasActiveServerBatchJobs()) {
+                clearInterval(serverBatchPollTimer);
+                serverBatchPollTimer = null;
+                return;
+            }
+            fetchServerBatchJobs(false);
+        }, 2000);
+    }
+
+    function fetchServerBatchJobs(isInitialLoad) {
+        return new Promise((resolve) => {
+            getApiClient(0, 10, async (client) => {
+                try {
+                    const baseUrl = client.serverAddress() || window.location.origin;
+                    const token = client.accessToken();
+                    const res = await fetch(
+                        `${baseUrl}/TranscodeDownloader/BatchJobs?api_key=${encodeURIComponent(token)}`,
+                        { headers: getAuthHeaders(client) }
+                    );
+                    if (!res.ok) {
+                        resolve();
+                        return;
+                    }
+                    const payload = await res.json();
+                    const list = Array.isArray(payload) ? payload.map(readBatchJobDto).filter(Boolean) : [];
+                    serverBatchJobs = list.sort((a, b) => String(b.createdAtUtc).localeCompare(String(a.createdAtUtc)));
+
+                    const isAndroid = isAndroidAppWebView();
+                    serverBatchJobs.forEach((job) => {
+                        if (job.status === 'completed' && job.downloadToken) {
+                            if (isInitialLoad) {
+                                // Don't auto-re-download old completed ZIPs on page reload.
+                                autoDownloadedBatchJobs.add(job.jobId);
+                            } else if (!autoDownloadedBatchJobs.has(job.jobId)) {
+                                autoDownloadedBatchJobs.add(job.jobId);
+                                if (!isAndroid) {
+                                    const url = `${baseUrl}/TranscodeDownloader/BatchJobs/${encodeURIComponent(job.jobId)}/Download?token=${encodeURIComponent(job.downloadToken)}`;
+                                    triggerUrlDownload(url, job.zipFileName);
+                                }
+                            }
+                        }
+                    });
+
+                    renderQueue();
+                    if (hasActiveServerBatchJobs()) {
+                        startServerBatchPolling();
+                    } else if (serverBatchPollTimer) {
+                        clearInterval(serverBatchPollTimer);
+                        serverBatchPollTimer = null;
+                    }
+                } catch (err) {
+                    console.warn('[TranscodeDownloader] Could not fetch batch ZIP jobs:', err);
+                }
+                resolve();
+            }, () => resolve());
+        });
+    }
+
+    function deleteServerBatchJob(jobId) {
+        serverBatchJobs = serverBatchJobs.filter(j => j.jobId !== jobId);
+        renderQueue();
+        getApiClient(0, 5, (client) => {
+            const baseUrl = client.serverAddress() || window.location.origin;
+            const token = client.accessToken();
+            fetch(
+                `${baseUrl}/TranscodeDownloader/BatchJobs/${encodeURIComponent(jobId)}?api_key=${encodeURIComponent(token)}`,
+                { method: 'DELETE', headers: getAuthHeaders(client) }
+            ).catch((err) => {
+                console.warn('[TranscodeDownloader] Failed to delete batch ZIP job:', err);
+            });
+        });
+    }
+
+    function onBatchZipClick(episodes, mode, fixedBitrate, videoCodec, audioCodec, audioLang, parentItem) {
+        if (!episodes || episodes.length === 0) return;
+        const fallbackSeriesName = parentItem && (parentItem.Type === 'Series' ? parentItem.Name : parentItem.SeriesName) || '';
+        const factor = videoCodecFactor(videoCodec);
+        const videoTag = codecTag(VIDEO_CODECS, videoCodec);
+        const audioTag = codecTag(AUDIO_CODECS, audioCodec);
+        const langTag = audioLang ? ` ${String(audioLang).toUpperCase()}` : '';
+        const qualityTag = mode === 'fixed'
+            ? formatBitrate(fixedBitrate)
+            : (mode === 'matched' ? t('MatchedQuality') : t('OriginalBitrate'));
+        const seasonSet = new Set(episodes.map(ep => ep.ParentIndexNumber).filter(n => n != null));
+        const isMultiSeason = parentItem && parentItem.Type === 'Series' && seasonSet.size > 1;
+        const title = parentItem && parentItem.Type === 'Season' && parentItem.SeriesName
+            ? `${parentItem.SeriesName} — ${parentItem.Name}`
+            : ((parentItem && parentItem.Name) || 'Show');
+        const zipFileName = buildBatchZipFileName(parentItem, mode, fixedBitrate, videoCodec, audioCodec, audioLang);
+
+        const items = episodes.map((ep) => {
+            const source = ep.MediaSources && ep.MediaSources[0];
+            const mediaSourceId = source && source.Id ? source.Id : ep.Id;
+            const metrics = getSourceMetrics(ep);
+            const bitrate = resolveEpisodeBitrate(metrics, mode, fixedBitrate, factor);
+            const audioStreamIndex = resolveEpisodeAudioStreamIndex(ep, audioLang);
+            let trackTag = '';
+            if (audioStreamIndex != null && source && Array.isArray(source.MediaStreams)) {
+                const stream = source.MediaStreams.find(s => s.Index === audioStreamIndex && s.Type === 'Audio');
+                if (stream && (stream.Language || stream.Title)) {
+                    trackTag = ` ${stream.Language ? stream.Language.toUpperCase() : stream.Title}`;
+                }
+            }
+            const suffix = ` [${videoTag} ${formatBitrate(bitrate).replace(' ', '')} ${audioTag}${trackTag}]`;
+            const filename = formatEpisodeFilename(ep, suffix, fallbackSeriesName);
+            const entryPath = buildZipEntryPath(ep, filename, isMultiSeason);
+            const estimatedBytes = Math.round(estimateEpisodeBytes(ep, bitrate));
+            return {
+                ItemId: ep.Id,
+                MediaSourceId: mediaSourceId,
+                VideoBitrate: bitrate,
+                VideoCodec: videoCodec,
+                AudioCodec: audioCodec,
+                AudioStreamIndex: audioStreamIndex,
+                EntryPath: entryPath,
+                DisplayName: ep.Name || filename,
+                EstimatedBytes: estimatedBytes,
+            };
+        });
+
+        showTransientNotice(t('BatchZipStarting'));
+
+        getApiClient(0, 5, async (client) => {
+            try {
+                const baseUrl = client.serverAddress() || window.location.origin;
+                const token = client.accessToken();
+                const headers = Object.assign({ 'Content-Type': 'application/json' }, getAuthHeaders(client));
+                const res = await fetch(
+                    `${baseUrl}/TranscodeDownloader/BatchJobs?api_key=${encodeURIComponent(token)}`,
+                    {
+                        method: 'POST',
+                        headers,
+                        body: JSON.stringify({
+                            Title: title,
+                            ZipFileName: zipFileName,
+                            CodecLabel: `${videoTag} · ${qualityTag} · ${audioTag}${langTag}`,
+                            Items: items,
+                        }),
+                    }
+                );
+                if (!res.ok) {
+                    showTransientNotice(t('BatchZipStartFailed').replace('{status}', `HTTP ${res.status}`));
+                    return;
+                }
+                const job = readBatchJobDto(await res.json());
+                if (job) {
+                    upsertServerBatchJob(job);
+                    renderQueue();
+                    startServerBatchPolling();
+                }
+            } catch (err) {
+                console.error('[TranscodeDownloader] Failed to start batch ZIP job:', err);
+                showTransientNotice(t('BatchZipStartFailed').replace('{status}', err && err.message ? err.message : 'network error'));
+            }
+        });
+    }
+
     function buildQueueEntry(baseUrl, itemId, token, authHeaders, selectedBitrate, item, videoCodec, audioCodec, audioStreamIndex, fallbackSeriesName) {
         const source = item.MediaSources && item.MediaSources[0];
         const mediaSourceId = source && source.Id
@@ -1869,29 +2369,7 @@
         }
 
         const suffix = ` [${videoTag} ${formatBitrate(selectedBitrate).replace(' ', '')} ${audioTag}${trackTag}]`;
-
-        const pad = (n) => String(n).padStart(2, '0');
-        let filename;
-        if (item.Type === 'Movie') {
-            filename = item.ProductionYear
-                ? `${item.Name} (${item.ProductionYear})${suffix}.mp4`
-                : `${item.Name}${suffix}.mp4`;
-        } else if (item.Type === 'Episode') {
-            const series = item.SeriesName || fallbackSeriesName || '';
-            const hasSeason = item.ParentIndexNumber != null;
-            const hasEp = item.IndexNumber != null;
-            const code = hasSeason && hasEp
-                ? `S${pad(item.ParentIndexNumber)}E${pad(item.IndexNumber)}`
-                : hasEp
-                    ? `E${pad(item.IndexNumber)}`
-                    : '';
-            const prefix = [series, code].filter(Boolean).join(' ');
-            const title = item.Name || '';
-            const base = [prefix, title].filter(Boolean).join(' - ') || 'episode';
-            filename = `${base}${suffix}.mp4`;
-        } else {
-            filename = `download${suffix}.mp4`;
-        }
+        const filename = formatEpisodeFilename(item, suffix, fallbackSeriesName);
 
         const durationSeconds = (item.RunTimeTicks || 0) / 10_000_000;
         const estimatedBytes = durationSeconds > 0 ? (selectedBitrate * durationSeconds) / 8 : 0;
@@ -1946,6 +2424,7 @@
     injectQueuePanel();
     initStrings();
     flushPendingStops();
+    fetchServerBatchJobs(true);
 
     // Re-fetch strings whenever Jellyfin changes the UI language (updates document.documentElement.lang).
     new MutationObserver(() => {

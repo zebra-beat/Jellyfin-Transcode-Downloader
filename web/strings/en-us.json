@@ -38,5 +38,18 @@
     "DefaultPerEpisode": "Default (per episode)",
     "BatchNotSupportedInAndroidApp": "Downloading entire seasons or shows is not supported inside the Jellyfin Android app. Open Jellyfin in your browser or on a desktop instead.",
     "QueueHeader": "Download queue ({count})",
-    "CancelAll": "Cancel all"
+    "CancelAll": "Cancel all",
+    "BatchDownloadMode": "Save as",
+    "BatchModeZip": "Single ZIP (Background)",
+    "BatchModeIndividual": "Individual files",
+    "BatchModeZipHint": "Transcodes in the background on the server and saves all episodes in one .zip file.",
+    "BatchModeAndroidZipHint": "Individual files are not supported in the Jellyfin Android app; Single ZIP runs on the server and downloads via your browser.",
+    "BatchZipStarting": "Starting background ZIP…",
+    "BatchZipQueued": "Queued (0 / {total} episodes)",
+    "BatchZipTranscoding": "Transcoding {current} / {total} · {episode}",
+    "BatchZipReady": "Ready · {completed} / {total} episodes ({size})",
+    "BatchZipReadyPartial": "Ready · {completed} / {total} episodes ({failed} failed) · {size}",
+    "BatchZipFailed": "Background ZIP failed.",
+    "BatchZipStartFailed": "Could not start background ZIP ({status}).",
+    "SaveZipBtn": "Save ZIP"
 }

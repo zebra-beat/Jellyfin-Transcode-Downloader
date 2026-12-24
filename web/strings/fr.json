@@ -38,5 +38,18 @@
     "DefaultPerEpisode": "Par défaut (par épisode)",
     "BatchNotSupportedInAndroidApp": "Le téléchargement de saisons ou de séries entières n'est pas pris en charge dans l'application Jellyfin Android. Ouvrez plutôt Jellyfin dans votre navigateur ou sur un ordinateur.",
     "QueueHeader": "File de téléchargement ({count})",
-    "CancelAll": "Tout annuler"
+    "CancelAll": "Tout annuler",
+    "BatchDownloadMode": "Enregistrer sous",
+    "BatchModeZip": "ZIP unique (Arrière-plan)",
+    "BatchModeIndividual": "Fichiers individuels",
+    "BatchModeZipHint": "Transcode en arrière-plan sur le serveur et enregistre tous les épisodes dans un seul fichier .zip.",
+    "BatchModeAndroidZipHint": "Les fichiers individuels ne sont pas pris en charge dans l'application Android Jellyfin ; le ZIP unique est créé sur le serveur et téléchargé via votre navigateur.",
+    "BatchZipStarting": "Démarrage du ZIP en arrière-plan…",
+    "BatchZipQueued": "En file d'attente (0 / {total} épisodes)",
+    "BatchZipTranscoding": "Transcodage {current} / {total} · {episode}",
+    "BatchZipReady": "Prêt · {completed} / {total} épisodes ({size})",
+    "BatchZipReadyPartial": "Prêt · {completed} / {total} épisodes ({failed} échoués) · {size}",
+    "BatchZipFailed": "Le ZIP en arrière-plan a échoué.",
+    "BatchZipStartFailed": "Impossible de démarrer le ZIP en arrière-plan ({status}).",
+    "SaveZipBtn": "Enregistrer le ZIP"
 }

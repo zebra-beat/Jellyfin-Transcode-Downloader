@@ -38,5 +38,18 @@
     "DefaultPerEpisode": "Standaard (per aflevering)",
     "BatchNotSupportedInAndroidApp": "Hele seizoenen of series downloaden wordt niet ondersteund in de Jellyfin Android-app. Open Jellyfin in plaats daarvan in je browser of op een desktop.",
     "QueueHeader": "Downloadwachtrij ({count})",
-    "CancelAll": "Alles annuleren"
+    "CancelAll": "Alles annuleren",
+    "BatchDownloadMode": "Opslaan als",
+    "BatchModeZip": "Eén ZIP (Achtergrond)",
+    "BatchModeIndividual": "Losse bestanden",
+    "BatchModeZipHint": "Transcodeert op de achtergrond op de server en slaat alle afleveringen op in één .zip-bestand.",
+    "BatchModeAndroidZipHint": "Losse bestanden worden niet ondersteund in de Jellyfin Android-app; Eén ZIP draait op de server en downloadt via je browser.",
+    "BatchZipStarting": "Achtergrond-ZIP starten…",
+    "BatchZipQueued": "In wachtrij (0 / {total} afleveringen)",
+    "BatchZipTranscoding": "Transcoderen {current} / {total} · {episode}",
+    "BatchZipReady": "Klaar · {completed} / {total} afleveringen ({size})",
+    "BatchZipReadyPartial": "Klaar · {completed} / {total} afleveringen ({failed} mislukt) · {size}",
+    "BatchZipFailed": "Achtergrond-ZIP mislukt.",
+    "BatchZipStartFailed": "Kon achtergrond-ZIP niet starten ({status}).",
+    "SaveZipBtn": "ZIP opslaan"
 }

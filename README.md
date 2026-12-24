@@ -36,6 +36,16 @@ Open the **"More" menu** (`⋯`) on any **season or show** (either on its detail
 card) and choose **"Download all (Transcode…)"**. The picker loads all downloadable episodes
 and lets you pick one codec and quality setting for the whole batch:
 
+- **Save as — Single ZIP (Background) or Individual files**:
+  - **Single ZIP (Background)** *(default)*: Jellyfin transcodes every episode sequentially in
+    the background on the server and packs them into one uncompressed ZIP64 archive (zero CPU
+    compression overhead, supports >4 GB shows). Multi-season shows are organized into
+    `Season 01/`, `Season 02/`, and `Specials/` folders inside the archive. Because it runs on
+    the server, you can navigate away or reload the tab and the queue panel restores live
+    progress automatically. When finished, your browser saves one `.zip` file (and a **Save ZIP**
+    button stays available in the queue panel for 2 hours before the server cleans up the
+    archive).
+  - **Individual files**: downloads each episode one by one directly in the browser queue.
 - **Per-episode resolution/bitrate matching**: choosing **Source resolution** matches each
   episode to its own native resolution and bitrate (e.g. mixed 1080p/4K seasons keep each
   episode's native resolution).
@@ -47,9 +57,11 @@ and lets you pick one codec and quality setting for the whole batch:
 - **Include Specials**: when downloading an entire show that has a Specials season (Season 0),
   specials are excluded by default and can be toggled on inside the picker.
 
-> Most browsers ask permission the first time a page triggers multiple file downloads in a row
-> — click **Allow** when prompted so every episode saves. Downloading entire seasons or shows is
-> not supported inside the Jellyfin Android app WebView; use a desktop or mobile browser instead.
+> When using **Individual files**, most browsers ask permission the first time a page triggers
+> multiple file downloads in a row — click **Allow** when prompted so every episode saves.
+> **Single ZIP (Background)** avoids multiple-download popups completely and works in the
+> Jellyfin Android app too (the finished `.zip` opens in your system browser via the **Save ZIP**
+> button).
 
 ### Choosing a codec
 
@@ -141,10 +153,10 @@ disappears with no file and no error. (The app's own Download button sidesteps t
 the item to the app's native downloader, which only knows how to fetch original files.)
 
 The plugin detects the app and hands the download to your **system browser** instead, which
-saves it normally. (Batch downloads for entire seasons or shows are disabled in the Android app
-since they would launch a separate browser intent for every episode.) The quality and codec
-picker for individual movies and episodes works exactly as it does elsewhere; what changes after
-you pick a tier:
+saves it normally. (For entire seasons or shows, **Individual files** is disabled in the Android
+app, while **Single ZIP (Background)** runs on the server and lets you tap **Save ZIP** to
+download the single archive via your browser.) The quality and codec picker for individual
+movies and episodes works exactly as it does elsewhere; what changes after you pick a tier:
 
 - there is **no progress bar, queue or cancel button** — the transfer belongs to the browser,
   so track it in the browser's own downloads list;

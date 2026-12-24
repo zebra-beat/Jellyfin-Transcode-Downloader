@@ -38,5 +38,18 @@
     "DefaultPerEpisode": "默认（按每集）",
     "BatchNotSupportedInAndroidApp": "Jellyfin 安卓客户端不支持下载整季或整部剧集。请在浏览器或桌面端打开 Jellyfin。",
     "QueueHeader": "下载队列 ({count})",
-    "CancelAll": "全部取消"
+    "CancelAll": "全部取消",
+    "BatchDownloadMode": "保存方式",
+    "BatchModeZip": "单个 ZIP（后台）",
+    "BatchModeIndividual": "单独文件",
+    "BatchModeZipHint": "在服务器后台转码，并将所有剧集保存为一个 .zip 文件。",
+    "BatchModeAndroidZipHint": "Jellyfin 安卓客户端不支持单独文件下载；单个 ZIP 在服务器后台生成并通过浏览器下载。",
+    "BatchZipStarting": "正在启动后台 ZIP…",
+    "BatchZipQueued": "排队中（0 / {total} 集）",
+    "BatchZipTranscoding": "正在转码 {current} / {total} · {episode}",
+    "BatchZipReady": "已就绪 · {completed} / {total} 集（{size}）",
+    "BatchZipReadyPartial": "已就绪 · {completed} / {total} 集（{failed} 集失败）· {size}",
+    "BatchZipFailed": "后台 ZIP 失败。",
+    "BatchZipStartFailed": "无法启动后台 ZIP（{status}）。",
+    "SaveZipBtn": "保存 ZIP"
 }

@@ -15,6 +15,10 @@ namespace Jellyfin.Plugin.TranscodeDownloader
 
             // Secondary path: also try File Transformation plugin registration + on-disk fallback.
             serviceCollection.AddHostedService<StartupTask>();
+
+            // Background server-side batch ZIP transcoder.
+            serviceCollection.AddSingleton<BatchTranscodeManager>();
+            serviceCollection.AddHostedService(sp => sp.GetRequiredService<BatchTranscodeManager>());
         }
     }
 }
