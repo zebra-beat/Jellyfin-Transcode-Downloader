@@ -928,11 +928,30 @@
 
     // --- Item metadata ---
 
-    function extractItemId(hash) {
-        const queryStart = hash.indexOf('?');
-        if (queryStart === -1) return null;
-        const params = new URLSearchParams(hash.slice(queryStart));
-        return params.get('id');
+    function extractItemIdFromLocation(loc) {
+        const location = loc || window.location;
+        const hash = (location && location.hash) || '';
+        const search = (location && location.search) || '';
+        const pathname = (location && location.pathname) || '';
+
+        const hashQueryStart = hash.indexOf('?');
+        if (hashQueryStart !== -1) {
+            const id = new URLSearchParams(hash.slice(hashQueryStart)).get('id');
+            if (isItemId(id)) return id;
+        }
+
+        if (search) {
+            const id = new URLSearchParams(search).get('id');
+            if (isItemId(id)) return id;
+        }
+
+        const hashMatch = hash.match(/\/details\/([0-9a-f-]{32,36})/i);
+        if (hashMatch && isItemId(hashMatch[1])) return hashMatch[1];
+
+        const pathMatch = pathname.match(/\/details\/([0-9a-f-]{32,36})/i);
+        if (pathMatch && isItemId(pathMatch[1])) return pathMatch[1];
+
+        return null;
     }
 
     // Item ids are 32 hex digits; menu entries carry a command name in the same attribute
@@ -1234,15 +1253,81 @@
         return !item.MediaType || item.MediaType === 'Video';
     }
 
-    function onHashChange() {
-        const hash = window.location.hash;
-        if (!hash.startsWith('#/details')) return;
+    let currentDetailItem = null;
 
-        const itemId = extractItemId(hash);
-        if (!itemId) return;
+    function syncDetailPageButton() {
+        const activePage = document.querySelector('.itemDetailsPage:not(.hide), .detailPage:not(.hide), [data-type="details"]:not(.hide)');
+        const bar = activePage ? activePage.querySelector('.mainDetailButtons') : document.querySelector('.mainDetailButtons');
+        if (!bar) return;
+
+        const existing = bar.querySelector('[data-id="qd-detail-download-all"]');
+        if (!currentDetailItem || !isBatchContainer(currentDetailItem)) {
+            if (existing) existing.remove();
+            return;
+        }
+
+        const itemId = currentDetailItem.Id;
+        if (existing && existing.getAttribute('data-qd-item-id') === itemId) return;
+        if (existing) existing.remove();
+
+        const btn = document.createElement('button');
+        btn.setAttribute('is', 'emby-button');
+        btn.setAttribute('type', 'button');
+        btn.className = 'button-flat detailButton emby-button';
+        btn.setAttribute('data-id', 'qd-detail-download-all');
+        btn.setAttribute('data-qd-item-id', itemId);
+        btn.setAttribute('title', t('DownloadAllTranscode'));
+        btn.setAttribute('aria-label', t('DownloadAllTranscode'));
+
+        const content = document.createElement('div');
+        content.className = 'detailButton-content';
+        const icon = document.createElement('span');
+        icon.className = 'material-icons detailButton-icon file_download';
+        icon.setAttribute('aria-hidden', 'true');
+        content.appendChild(icon);
+        btn.appendChild(content);
+
+        btn.addEventListener('click', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            showQualitySheet(itemId);
+        });
+
+        const moreBtn = bar.querySelector('.btnMoreCommands');
+        if (moreBtn) {
+            bar.insertBefore(btn, moreBtn);
+        } else {
+            bar.appendChild(btn);
+        }
+    }
+
+    function onRouteChange() {
+        const itemId = extractItemIdFromLocation();
+        if (!itemId) {
+            currentItemId = null;
+            currentItemPromise = null;
+            currentDetailItem = null;
+            syncDetailPageButton();
+            return;
+        }
+
+        if (itemId === currentItemId) {
+            syncDetailPageButton();
+            return;
+        }
 
         currentItemId = itemId;
-        currentItemPromise = fetchItemMetadata(itemId);
+        currentDetailItem = null;
+        const promise = fetchItemMetadata(itemId);
+        currentItemPromise = promise;
+        syncDetailPageButton();
+
+        promise.then((item) => {
+            if (currentItemId === itemId) {
+                currentDetailItem = item;
+                syncDetailPageButton();
+            }
+        }).catch(() => {});
     }
 
     // --- Action sheet menu injection ---
@@ -1276,7 +1361,7 @@
 
         // Bound now, while the sheet's trigger is still known — by the time the entry is
         // clicked the click target is the entry itself.
-        const itemId = takeContextMenuItemId() || extractItemId(window.location.hash);
+        const itemId = takeContextMenuItemId() || extractItemIdFromLocation();
         if (!itemId) return;
 
         const isDownloadAll = downloadBtn.getAttribute('data-id') === 'downloadall';
@@ -2408,18 +2493,87 @@
     document.addEventListener('click', recordContextMenuTarget, true);
     document.addEventListener('contextmenu', recordContextMenuTarget, true);
 
-    const _menuObserver = new MutationObserver(() => {
-        const downloadBtn = document.querySelector('.actionSheetMenuItem[data-id="download"], .actionSheetMenuItem[data-id="downloadall"]');
-        if (downloadBtn) injectMenuItems(downloadBtn);
-    });
+    const ITEM_MENU_COMMAND_IDS = new Set([
+        'edit', 'delete', 'refresh', 'addtoplaylist', 'addtocollection',
+        'share', 'identify', 'editimages', 'editsubtitles', 'open',
+        'resume', 'queue', 'queuenext', 'copy-stream',
+    ]);
+
+    function isItemContextMenu(scroller) {
+        if (!scroller || typeof scroller.querySelectorAll !== 'function') return false;
+        const items = scroller.querySelectorAll('.actionSheetMenuItem[data-id]');
+        for (const el of items) {
+            if (ITEM_MENU_COMMAND_IDS.has(el.getAttribute('data-id'))) return true;
+        }
+        return false;
+    }
+
+    function collectActionSheetContainers() {
+        const scrollers = Array.from(document.querySelectorAll('.actionSheetScroller'));
+        if (scrollers.length > 0) return scrollers;
+        const containers = new Set();
+        document.querySelectorAll('.actionSheetMenuItem').forEach((el) => {
+            if (el.parentNode) containers.add(el.parentNode);
+        });
+        return Array.from(containers);
+    }
+
+    function processActionSheets() {
+        const locId = extractItemIdFromLocation();
+        if (locId !== currentItemId) {
+            onRouteChange();
+        } else if (currentDetailItem && isBatchContainer(currentDetailItem)) {
+            syncDetailPageButton();
+        }
+
+        const containers = collectActionSheetContainers();
+        for (const scroller of containers) {
+            if (scroller.querySelector('[data-id^="qd-"]')) continue;
+
+            const downloadBtn = scroller.querySelector('.actionSheetMenuItem[data-id="download"], .actionSheetMenuItem[data-id="downloadall"]');
+            if (downloadBtn) {
+                injectMenuItems(downloadBtn);
+                continue;
+            }
+
+            if (scroller.dataset && scroller.dataset.qdChecked === '1') continue;
+            if (!isItemContextMenu(scroller)) continue;
+
+            if (scroller.dataset) scroller.dataset.qdChecked = '1';
+            const itemId = takeContextMenuItemId() || extractItemIdFromLocation();
+            if (!itemId) continue;
+
+            itemMetadata(itemId).then((item) => {
+                if (!scroller.isConnected || scroller.querySelector('[data-id^="qd-"]')) return;
+                if (!isBatchContainer(item) && !isTranscodable(item)) return;
+
+                const label = isBatchContainer(item) ? t('DownloadAllTranscode') : t('DownloadTranscode');
+                const transcodeBtn = makeMenuItem('video_settings', label, () => {
+                    closeActiveSheet();
+                    showQualitySheet(itemId);
+                });
+
+                const deleteBtn = scroller.querySelector('.actionSheetMenuItem[data-id="delete"]');
+                const divider = scroller.querySelector('.actionSheetDivider');
+                if (deleteBtn) {
+                    deleteBtn.insertAdjacentElement('beforebegin', transcodeBtn);
+                } else if (divider) {
+                    divider.insertAdjacentElement('beforebegin', transcodeBtn);
+                } else {
+                    scroller.appendChild(transcodeBtn);
+                }
+            }).catch(() => {});
+        }
+    }
+
+    const _menuObserver = new MutationObserver(processActionSheets);
     _menuObserver.observe(document.body, { childList: true, subtree: true });
 
     console.log('[TranscodeDownloader] plugin loaded');
-    window.addEventListener('hashchange', onHashChange);
+    window.addEventListener('hashchange', onRouteChange);
+    window.addEventListener('popstate', onRouteChange);
 
-    if (window.location.hash.startsWith('#/details')) {
-        onHashChange();
-    }
+    onRouteChange();
 
     injectQueuePanel();
     initStrings();

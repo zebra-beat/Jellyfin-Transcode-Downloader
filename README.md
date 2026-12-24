@@ -32,9 +32,10 @@ when the one ahead of it finishes.
 
 ### Downloading entire seasons or shows
 
-Open the **"More" menu** (`⋯`) on any **season or show** (either on its detail page or on its
-card) and choose **"Download all (Transcode…)"**. The picker loads all downloadable episodes
-and lets you pick one codec and quality setting for the whole batch:
+On any **season or show** page, click the **download icon button** right in the page action bar
+(next to `⋯`), or open the **"More" menu** (`⋯`) on the detail page or any season/show card and
+choose **"Download all (Transcode…)"**. The picker loads all downloadable episodes and lets you
+pick one codec and quality setting for the whole batch:
 
 - **Save as — Single ZIP (Background) or Individual files**:
   - **Single ZIP (Background)** *(default)*: Jellyfin transcodes every episode sequentially in
